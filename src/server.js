@@ -1,7 +1,7 @@
 /**
- * WhatsTask Auto-Followup Bot (Final v3.6 - Clean Minimal Messages + Silent Mode on Replies)
+ * WhatsTask Auto-Followup Bot (Final v3.7 - Clean Minimal Messages + Silent Mode on Replies)
  *
- * KEY UPGRADES IN v3.6:
+ * KEY UPGRADES IN v3.7:
  * 1. ULTRA-CLEAN TASK MESSAGES (No Clutter!):
  *    - Removed "NEW TASK ASSIGNED", "Auto-Reminder:", "Update देने के लिए...", "काम पूरा होने पर बॉस...", "Progress: 0%", and "Last Note:".
  *    - When you assign 1 task or 10 tasks (in personal chat or group), it ONLY shows the clean task text as-is:
@@ -360,12 +360,13 @@ function sendWhatsAppMessage(rawJid, text, savedMentions = [], fallbackJid = nul
 function formatCleanTaskMessage(tasksList, isReminder = false, reminderNumber = 1) {
   const header = isReminder ? `⏰ *Reminder ${reminderNumber}:*` : '📌 *Task:*';
   if (tasksList.length === 1) {
-    return `${header} ${tasksList[0].title}`;
+    const body = (tasksList[0].title || '').trim();
+    return body.includes('\n') ? `${header}\n\n${body}` : `${header} ${body}`;
   }
-  const lines = tasksList
-    .map((t, idx) => `${idx + 1}. ${t.title}`)
-    .join('\n');
-  return `${header}\n${lines}`;
+  const blocks = tasksList
+    .map(t => (t.title || '').trim())
+    .join('\n\n---\n\n');
+  return `${header}\n\n${blocks}`;
 }
 
 /**
@@ -519,49 +520,14 @@ function parseIntervalMinutes(rawText, defaultMins = 1440) {
   return defaultMins;
 }
 
+// v3.7: Keep the ENTIRE message as ONE single task exactly as written (no splitting, no prepending headers!)
 function extractMultipleTasks(rawBody) {
-  const bodyAfterPrefix = rawBody
-    .replace(/^(?:task|टास्क)\s*:\s*/i, '')
-    .replace(/\[(\d+\s*(?:m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days))\]/gi, '')
-    .trim();
-
-  const lines = bodyAfterPrefix
-    .split(/\n+/)
-    .map(l => l.trim())
-    .filter(Boolean);
-
-  if (lines.length > 1) {
-    let assigneeHeader = '';
-    let taskLines = lines;
-    if (lines[0].split(/\s+/).length <= 3 && !/^\d+[\.\)]/.test(lines[0])) {
-      assigneeHeader = lines[0];
-      taskLines = lines.slice(1);
-    }
-    return taskLines.map(line => {
-      const cleanedLine = line.replace(/^\d+[\.\)\-]\s*/, '').replace(/^[\-\*•]\s*/, '').trim();
-      return assigneeHeader ? `${assigneeHeader} - ${cleanedLine}` : cleanedLine;
-    }).filter(Boolean);
-  }
-
-  if (/\b1[\.\)]\s+.+\b2[\.\)]\s+/i.test(bodyAfterPrefix)) {
-    const parts = bodyAfterPrefix.split(/\s*(?=\b\d+[\.\)]\s+)/).map(p => p.trim()).filter(Boolean);
-    let prefix = '';
-    let items = parts;
-    if (!/^\d+[\.\)]/.test(parts[0])) {
-      prefix = parts[0];
-      items = parts.slice(1);
-    }
-    return items.map(item => {
-      const clean = item.replace(/^\d+[\.\)]\s*/, '').trim();
-      return prefix ? `${prefix} - ${clean}` : clean;
-    });
-  }
-
-  return [cleanTaskText(rawBody)];
+  const exactBody = cleanTaskText(rawBody);
+  return exactBody ? [exactBody] : [];
 }
 
 /**
- * STRICT SILENT PARSER (v3.6):
+ * STRICT SILENT PARSER (v3.7):
  * - Ignores ALL employee/chat replies so the bot NEVER sends automatic reply messages!
  * - ONLY reacts if Boss explicitly writes "Close #147", "Approve #147", "Close #147 #148", or "Close all" / "Approve all" to stop a task.
  */
@@ -584,6 +550,14 @@ function parseBossCloseCommand(text) {
   }
 
   return null;
+}
+
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
 
 function formatIntervalLabel(mins) {
@@ -981,7 +955,7 @@ app.post('/api/reset-session', async (req, res) => {
 });
 
 /**
- * Assign New Task(s) from Dashboard (v3.6):
+ * Assign New Task(s) from Dashboard (v3.7):
  * - Default interval is 1440 mins (24 Hours).
  * - Sends ONE clean minimal message with ONLY the task text (no extra boilerplate).
  */
@@ -1006,7 +980,7 @@ app.post('/api/assign', async (req, res) => {
       batchId,
       chatId: jid,
       chatIdLocked: true,
-      title: employeeName ? `@${employeeName} - ${title}` : title,
+      title: title,
       mentions: [],
       assignee: employeeName || 'Employee',
       progress: 0,
@@ -1073,7 +1047,7 @@ app.get('/', async (req, res) => {
   <meta charset="UTF-8">
   <meta name="google" content="notranslate">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>WhatsTask Auto-Followup Bot v3.6</title>
+  <title>WhatsTask Auto-Followup Bot v3.7</title>
   <style>
     body { background:#0b1120; color:#f8fafc; font-family:system-ui,-apple-system,sans-serif; margin:0; padding:16px; }
     .card { background:#151f32; border:1px solid #263554; border-radius:16px; padding:20px; max-width:540px; margin:0 auto 16px; }
@@ -1092,7 +1066,7 @@ app.get('/', async (req, res) => {
 </head>
 <body>
   <div class="card" style="text-align:center;">
-    <h1>WhatsTask Auto-Followup Bot v3.6</h1>
+    <h1>WhatsTask Auto-Followup Bot v3.7</h1>
     <p style="color:#94a3b8; font-size:13px; margin:0;">Clean Minimal Tasks • Silent on Replies • Default 24h (9 AM - 6 PM)</p>
     <div id="statusBadgeContainer">
       ${isConnected
@@ -1173,13 +1147,13 @@ app.get('/', async (req, res) => {
   `}
 
   <div class="card" style="border-color:#14532d; background:#0c1f17;">
-    <h4 style="color:#4ade80; margin:0 0 8px;">💡 क्लीन टास्क और ऑटो-रिमाइंडर (v3.6)</h4>
+    <h4 style="color:#4ade80; margin:0 0 8px;">💡 क्लीन टास्क और ऑटो-रिमाइंडर (v3.7)</h4>
     <p style="font-size:13px; color:#cbd5e1; margin:0 0 6px;">1. <b>Task:</b> लिखकर टास्क डालने पर बस साफ टास्क ही दिखेगा (कोई फालतू टेक्स्ट नहीं) और डिफ़ॉल्ट <b>24 Hours</b> का रिमाइंडर सेट होगा।</p>
     <p style="font-size:13px; color:#cbd5e1; margin:0 0 6px;">2. किसी के रिप्लाई करने पर बॉट कोई ऑटो-रिप्लाई नहीं भेजेगा—जब तक आप खुद डैशबोर्ड से <b>Close</b> न करें (या WhatsApp में <b>Close #147</b> / <b>Close all</b> न लिखें), रिमाइंडर चलता रहेगा।</p>
   </div>
 
   <div class="card">
-    <h3 style="margin-top:0;">Assign New Task (One or Multiple)</h3>
+    <h3 style="margin-top:0;">Assign New Task</h3>
     <form method="POST" action="/api/assign">
       <input name="employeeName" placeholder="Employee Name (e.g. Ram Sir)" required />
       <input name="phone" placeholder="WhatsApp Number with 91 (e.g. 919876543210)" required />
@@ -1208,7 +1182,7 @@ app.get('/', async (req, res) => {
     ${activeTasks.length === 0 ? '<p style="color:#64748b; font-size:14px;">कोई पेंडिंग टास्क नहीं है।</p>' : activeTasks.map(t => `
       <div class="task-row">
         <div style="flex:1; min-width:200px;">
-          <div style="font-weight:700; font-size:14px;">#${t.id}: ${t.title}</div>
+          <div style="font-weight:700; font-size:14px; white-space:pre-wrap; line-height:1.45;">#${t.id}: ${escapeHtml(t.title)}</div>
           <div style="font-size:11px; color:#38bdf8; margin-top:4px;">
             ${formatIntervalLabel(t.intervalMins)} • <span style="color:#fbbf24;">${formatNextDueInfo(t.nextNudgeAt)}</span>
             • <span style="color:#94a3b8;">Reminders: ${t.reminderCount || 0} | Last: ${formatISTTime(t.lastNudgeAt)}</span>
