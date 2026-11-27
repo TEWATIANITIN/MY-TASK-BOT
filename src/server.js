@@ -1,15 +1,25 @@
 /**
- * WhatsTask Auto-Followup Bot (Final v3.3 - Default 24 Hours Reminder + Combined Multi-Task Reminders)
+ * WhatsTask Auto-Followup Bot (Final v3.6 - Clean Minimal Messages + Silent Mode on Replies)
  *
- * KEY UPGRADES IN v3.3:
- * 1. DEFAULT REMINDER CHANGED TO 24 HOURS (1440 Minutes):
- *    - Whenever you assign a task in WhatsApp without specifying a bracket interval (like `[15m]` or `[2h]`), the default reminder interval is now 24 Hours (1440 mins) instead of 2 Hours!
- *    - Also made "Remind every 24 Hours (Daily 9AM-6PM)" the default selected option in the Dashboard dropdown.
- * 2. COMBINED SINGLE REMINDER FOR MULTIPLE TASKS (No More 10 Separate Messages Spam!):
- *    - When you assign multiple tasks to an employee, the bot sends ONE combined summary message when assigning AND ONE combined reminder message when due.
- * 3. MULTI-TASK BULK REPLY SUPPORT:
- *    - Employees can reply to multiple tasks in a single message (e.g. `#117 50% #118 done #123 30%`) and the bot updates all of them at once.
- * 4. Preserves all v3.1/v3.2 fixes: Locked Phone JID (`@s.whatsapp.net`), Zero "Waiting for this message" fix, Strict 9:00 AM - 6:00 PM IST schedule, and Manual "🔔 Remind" button.
+ * KEY UPGRADES IN v3.6:
+ * 1. ULTRA-CLEAN TASK MESSAGES (No Clutter!):
+ *    - Removed "NEW TASK ASSIGNED", "Auto-Reminder:", "Update देने के लिए...", "काम पूरा होने पर बॉस...", "Progress: 0%", and "Last Note:".
+ *    - When you assign 1 task or 10 tasks (in personal chat or group), it ONLY shows the clean task text as-is:
+ *      • Single task:  📌 *Task (#147):* Samant sir ke liye project manager dekha kya
+ *      • Multiple tasks:
+ *        📌 *Tasks:*
+ *        1. *#147:* Task one
+ *        2. *#148:* Task two
+ *    - Automatic reminders are equally clean & combined (1 message for all pending tasks of that person/group):
+ *      • Single reminder:  ⏰ *Reminder (#147):* Samant sir ke liye project manager dekha kya
+ *      • Multiple reminders:
+ *        ⏰ *Reminder:*
+ *        1. *#147:* Task one
+ *        2. *#148:* Task two
+ * 2. ZERO AUTO-REPLIES ON EMPLOYEE REPLIES (100% Silent):
+ *    - If anyone replies to a task ("done", "50%", "delay", or anything), the bot will NOT send any automatic reply and will NOT stop the reminder.
+ *    - Reminders keep running on schedule (default 24 hours, 9 AM - 6 PM IST) until YOU explicitly close/delete the task from the Dashboard OR type `Close #147` / `Approve #147` / `Close all` on WhatsApp.
+ * 3. Preserves all rock-solid v3.3 fixes: Default 24h interval, Combined Multi-Task Reminders, Locked Phone JID (`@s.whatsapp.net`), Zero "Waiting for this message" fix, Strict 9 AM - 6 PM IST auto-window, and Manual "🔔 Remind" button.
  */
 
 const express = require('express');
@@ -156,15 +166,16 @@ for (const t of store.tasks) {
       t.mentions = [];
     }
 
-    if (typeof t.progress === 'number' && t.progress < 100 && t.status === 'pending_approval') {
-      t.status = 'in_progress';
+    t.status = 'in_progress';
+    if (typeof t.reminderCount !== 'number') {
+      t.reminderCount = 0;
     }
 
     if (!t.nextNudgeAt) {
       t.nextNudgeAt = Date.now() + (t.intervalMins || 1440) * 60000;
     }
 
-    // Align tasks of the same chat + same interval that were created within 2 minutes of each other so they remind together!
+    // Align tasks of the same chat + same interval created within 5 mins of each other so they remind together
     const syncKey = `${t.chatId}_${t.intervalMins}`;
     if (!chatIntervalSyncMap.has(syncKey)) {
       chatIntervalSyncMap.set(syncKey, t.nextNudgeAt);
@@ -343,9 +354,22 @@ function sendWhatsAppMessage(rawJid, text, savedMentions = [], fallbackJid = nul
 }
 
 /**
- * Sends a COMBINED reminder for a list of tasks belonging to the same chat/employee!
- * - If 1 task is due: sends the clean single-task reminder format.
- * - If multiple tasks (e.g., #117 to #126) are due for the same chat: sends ONE single combined message listing all of them together!
+ * Formats a clean, minimal Task list message with ZERO extra boilerplate text.
+ * Works identically for 1 task or 10 tasks, single person or group.
+ */
+function formatCleanTaskMessage(tasksList, isReminder = false, reminderNumber = 1) {
+  const header = isReminder ? `⏰ *Reminder ${reminderNumber}:*` : '📌 *Task:*';
+  if (tasksList.length === 1) {
+    return `${header} ${tasksList[0].title}`;
+  }
+  const lines = tasksList
+    .map((t, idx) => `${idx + 1}. ${t.title}`)
+    .join('\n');
+  return `${header}\n${lines}`;
+}
+
+/**
+ * Sends a clean, minimal COMBINED reminder for tasks belonging to the same chat/employee.
  */
 async function triggerBatchReminder(tasksList, isManual = false) {
   if (!Array.isArray(tasksList) || tasksList.length === 0) return false;
@@ -361,40 +385,13 @@ async function triggerBatchReminder(tasksList, isManual = false) {
     firstTask.altChatId = tmp;
   }
 
-  let messageText = '';
   const allMentions = [];
   for (const t of tasksList) {
     if (Array.isArray(t.mentions)) allMentions.push(...t.mentions);
   }
 
-  if (tasksList.length === 1) {
-    const task = tasksList[0];
-    const headerPrefix = isManual ? '🔔 *MANUAL REMINDER' : '⏰ *TASK REMINDER';
-    if (task.status === 'pending_approval') {
-      messageText = `🔔 *PENDING BOSS APPROVAL (#${task.id})*\n\n📌 *Task:* ${task.title}\nयह काम पूरा रिपोर्ट किया गया है। रिमाइंडर बंद करने के लिए *"Approve #${task.id}"* लिखें।`;
-    } else {
-      messageText = `${headerPrefix} (#${task.id})*\n\n📌 *Task:* ${task.title}\n📈 *Current Progress:* ${task.progress}% पूरा हुआ (${100 - task.progress}% बाकी है)\n📝 *Last Note:* ${task.lastNote || 'कोई अपडेट नहीं'}\n\nकृपया इस मैसेज पर Reply करें या लिखें: *"#${task.id} 40% हो गया"*`;
-    }
-  } else {
-    // COMBINED SINGLE REMINDER FOR MULTIPLE TASKS!
-    const headerTitle = isManual
-      ? `🔔 *MANUAL REMINDER (${tasksList.length} Pending Tasks)*`
-      : `⏰ *TASK REMINDER (${tasksList.length} Pending Tasks)*`;
-
-    const lines = tasksList.map(t => {
-      const statusTag = t.status === 'pending_approval'
-        ? '✅ *100% (Needs Boss Approval)*'
-        : `📈 *${t.progress}% पूरा* (${100 - t.progress}% बाकी)`;
-      const noteStr = t.lastNote && t.lastNote !== 'Assigned' && t.lastNote !== 'Assigned from Dashboard'
-        ? ` | 📝 _"${t.lastNote}"_`
-        : '';
-      return `🔹 *#${t.id}:* ${t.title}\n   └ ${statusTag}${noteStr}`;
-    }).join('\n\n');
-
-    const ex1 = tasksList[0].id;
-    const ex2 = tasksList[1].id;
-    messageText = `${headerTitle}\n\n${lines}\n\n💡 *एक साथ या अलग-अलग अपडेट ऐसे दें:*\n• *"#${ex1} 50% #${ex2} 100%"*\n• या किसी एक का: *"#${ex1} 40% हो गया"*`;
-  }
+  const nextReminderNum = Math.max(...tasksList.map(t => t.reminderCount || 0)) + 1;
+  const messageText = formatCleanTaskMessage(tasksList, true, nextReminderNum);
 
   const sentResult = await sendWhatsAppMessage(
     firstTask.chatId,
@@ -406,12 +403,13 @@ async function triggerBatchReminder(tasksList, isManual = false) {
   if (sentResult) {
     const finishNow = Date.now();
     for (const t of tasksList) {
+      t.reminderCount = nextReminderNum;
       t.lastNudgeAt = finishNow;
       t.nextNudgeAt = finishNow + (t.intervalMins || 1440) * 60000;
       t.lastSendError = null;
     }
     saveStore();
-    console.log(`✅ Sent combined reminder for ${tasksList.length} task(s) [${tasksList.map(t => '#' + t.id).join(', ')}] to ${sentResult.usedJid}`);
+    console.log(`✅ Sent clean reminder for ${tasksList.length} task(s) [${tasksList.map(t => '#' + t.id).join(', ')}] to ${sentResult.usedJid}`);
     return true;
   } else {
     for (const t of tasksList) {
@@ -422,14 +420,9 @@ async function triggerBatchReminder(tasksList, isManual = false) {
   }
 }
 
-// Keep single-task wrapper for compatibility
-async function triggerTaskReminder(task, isManual = false) {
-  return triggerBatchReminder([task], isManual);
-}
-
 /**
  * Check and dispatch any due reminders (Strictly runs only between 9:00 AM and 6:00 PM IST)
- * GROUPS all due tasks by `chatId` so an employee with 10 tasks gets ONE combined reminder message instead of 10 separate messages!
+ * Groups all due tasks by `chatId` so an employee with multiple tasks gets ONE clean message.
  */
 async function checkAndSendDueReminders() {
   if (isCheckingReminders) return;
@@ -439,14 +432,12 @@ async function checkAndSendDueReminders() {
   isCheckingReminders = true;
   try {
     const now = Date.now();
-    // Look ahead by 60 seconds when grouping so tasks created in the same batch (even if 10s apart) always get grouped together!
     const dueTasks = store.tasks.filter(
       t => t.status !== 'completed' && (!t.nextNudgeAt || t.nextNudgeAt <= now)
     );
 
     if (dueTasks.length === 0) return;
 
-    // Group due tasks by normalized chatId (and include any sibling active tasks of the same chat & interval that are due within the next 2 minutes)
     const groupedByChat = new Map();
     const includedTaskIds = new Set();
 
@@ -460,7 +451,6 @@ async function checkAndSendDueReminders() {
         includedTaskIds.add(task.id);
       }
 
-      // Also pull in any sibling tasks of the same chat + same interval whose timer is due within the next 2 minutes so a batch never splits!
       const siblings = store.tasks.filter(
         s =>
           s.status !== 'completed' &&
@@ -478,7 +468,6 @@ async function checkAndSendDueReminders() {
 
     for (const [, chatTasks] of groupedByChat.entries()) {
       if (isQuietHours() || !isConnected) break;
-      // Sort by task ID ascending (#117, #118, #119...)
       chatTasks.sort((a, b) => a.id - b.id);
       await triggerBatchReminder(chatTasks, false);
     }
@@ -507,7 +496,7 @@ function cleanTaskText(rawText) {
     .trim();
 }
 
-// Default interval is now 1440 minutes (24 Hours) when no interval tag is provided in WhatsApp!
+// Default interval is 1440 minutes (24 Hours) when no interval tag is provided in WhatsApp
 function parseIntervalMinutes(rawText, defaultMins = 1440) {
   const m = rawText.match(/\[(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)\]/i);
   if (m) {
@@ -572,167 +561,29 @@ function extractMultipleTasks(rawBody) {
 }
 
 /**
- * Parse a single segment for one task (used by both single reply and multi-task bulk reply)
+ * STRICT SILENT PARSER (v3.6):
+ * - Ignores ALL employee/chat replies so the bot NEVER sends automatic reply messages!
+ * - ONLY reacts if Boss explicitly writes "Close #147", "Approve #147", "Close #147 #148", or "Close all" / "Approve all" to stop a task.
  */
-function classifyTaskUpdateSegment(segmentText, targetTaskId) {
-  const raw = (segmentText || '').trim();
-  const lower = raw.toLowerCase();
-
-  const textWithoutIdsAndMentions = lower
-    .replace(/@\d{10,18}\b/g, '')
-    .replace(/(?:#|task\s*)\d+/gi, '');
-  const pctMatch = textWithoutIdsAndMentions.match(/\b(\d{1,3})\s*(?:%|percent|prcnt|प्रतिशत|फीसदी)/i);
-
-  if (pctMatch) {
-    const pct = Math.min(100, Math.max(0, parseInt(pctMatch[1], 10)));
-    if (pct < 100) {
-      return { type: 'progress_update', targetId: targetTaskId, progress: pct, note: raw };
-    } else {
-      return { type: 'employee_claim_done', targetId: targetTaskId, progress: 100, note: raw };
-    }
-  }
-
-  const isNotDone = /\b(poora nahi|pura nahi|nahi hua|nhi hua|abhi nahi|pending hai|baaki hai|baki hai)\b|पूरा नहीं|नहीं हुआ|बाकी है/i.test(lower);
-  if (isNotDone || /\b(delay|late|time lagega|kal|parson|ruk|atka|blocked|stuck|wait|baaki|baki|chalu hai|chal raha|kar raha|kr raha|working)\b|डिले|देरी|कल|चल रहा|कर रहा/i.test(lower)) {
-    return { type: 'delay_or_note', targetId: targetTaskId, reopenFrom100: isNotDone, note: raw };
-  }
-
-  if (/\b(aadha|adha|half)\b|आधा/i.test(lower)) {
-    return { type: 'progress_update', targetId: targetTaskId, progress: 50, note: raw };
-  }
-
-  if (/\b(thoda|shuru|started)\b|थोड़ा|शुरू/i.test(lower)) {
-    return { type: 'progress_update', targetId: targetTaskId, progress: 20, note: raw };
-  }
-
-  if (/\b(done|completed|complete|ho gaya|hogaya|ho gya|khatam|poora ho gaya)\b|हो गया|पूरा हो गया|खत्म/i.test(lower)) {
-    return { type: 'employee_claim_done', targetId: targetTaskId, progress: 100, note: raw };
-  }
-
-  return { type: 'general_qa_note', targetId: targetTaskId, note: raw };
-}
-
-/**
- * STRICT REPLY PARSER (v3.3 - Supports Single OR Multi-Task Bulk Replies!)
- */
-function parseIncomingReply(text, quotedText, chatMatchedTasks, allActiveTasks) {
+function parseBossCloseCommand(text) {
   const raw = (text || '').trim();
   const lower = raw.toLowerCase();
 
-  // 1. HARD LOOP GUARD
-  if (
-    raw.startsWith('👍') ||
-    raw.startsWith('📋') ||
-    raw.startsWith('✅') ||
-    raw.startsWith('⏰') ||
-    raw.startsWith('📊') ||
-    raw.startsWith('🔔') ||
-    raw.startsWith('⚠️') ||
-    raw.startsWith('🚨') ||
-    raw.startsWith('📝') ||
-    lower.includes('update recorded') ||
-    lower.includes('new task assigned') ||
-    lower.includes('multiple tasks assigned') ||
-    lower.includes('task completed') ||
-    lower.includes('next check-in') ||
-    lower.includes('auto-reminder:') ||
-    lower.includes('manual reminder') ||
-    lower.includes('approval needed') ||
-    lower.includes('pending boss approval') ||
-    lower.includes('delay / status noted') ||
-    lower.includes('note recorded') ||
-    lower.includes('combined task update')
-  ) {
-    return { ignore: true };
+  if (raw.startsWith('📌') || raw.startsWith('⏰') || raw.startsWith('✅')) {
+    return null;
   }
 
-  // 2. Boss/Manager Approval ("Approve #101", "Approve #117 #118", "Close #101", "Approve all")
   if (/^(?:approve|close|final\s*done)\b/i.test(lower)) {
     if (/\ball\b/i.test(lower)) {
-      return { ignore: false, type: 'manager_approve', targetId: 'all' };
+      return { type: 'close_all' };
     }
     const ids = Array.from(lower.matchAll(/(?:#|task\s*)?(\d{3,4})\b/g)).map(m => parseInt(m[1], 10));
     if (ids.length > 0) {
-      return { ignore: false, type: 'manager_approve_multi', targetIds: ids };
+      return { type: 'close_ids', targetIds: ids };
     }
   }
 
-  // 3. Check if the message mentions MULTIPLE explicit task IDs (e.g. "#117 50% #118 80%")
-  const explicitMatches = Array.from(raw.matchAll(/(?:#|task\s*)(\d{3,4})\b/gi));
-  const validExplicitMatches = explicitMatches.filter(m => {
-    const idNum = parseInt(m[1], 10);
-    return allActiveTasks.some(t => t.id === idNum);
-  });
-
-  if (validExplicitMatches.length > 1) {
-    const updates = [];
-    for (let i = 0; i < validExplicitMatches.length; i++) {
-      const currentMatch = validExplicitMatches[i];
-      const idNum = parseInt(currentMatch[1], 10);
-      const startIdx = currentMatch.index;
-      const endIdx = i + 1 < validExplicitMatches.length ? validExplicitMatches[i + 1].index : raw.length;
-      const segment = raw.slice(startIdx, endIdx).trim();
-      updates.push(classifyTaskUpdateSegment(segment, idNum));
-    }
-    return { ignore: false, type: 'multi_task_update', updates };
-  }
-
-  // 4. Single explicit Task ID (#101) OR quoted Bot message with (#101)
-  let targetTaskId = null;
-  let isExplicitlyTargeted = false;
-
-  if (validExplicitMatches.length === 1) {
-    targetTaskId = parseInt(validExplicitMatches[0][1], 10);
-    isExplicitlyTargeted = true;
-  }
-
-  if (!targetTaskId && quotedText) {
-    const allQuotedIds = Array.from(quotedText.matchAll(/#(\d{3,4})\b/g))
-      .map(m => parseInt(m[1], 10))
-      .filter(idNum => allActiveTasks.some(t => t.id === idNum));
-    const uniqueQuotedIds = Array.from(new Set(allQuotedIds));
-
-    if (uniqueQuotedIds.length === 1) {
-      targetTaskId = uniqueQuotedIds[0];
-      isExplicitlyTargeted = true;
-    } else if (uniqueQuotedIds.length > 1) {
-      const textWithoutIds = lower.replace(/@\d{10,18}\b/g, '');
-      const pctMatch = textWithoutIds.match(/\b(\d{1,3})\s*(?:%|percent|prcnt|प्रतिशत|फीसदी)/i);
-      if (/\b(all|sab|saare|सारे|सब)\b/i.test(lower) && (pctMatch || /\b(done|ho gaya|complete)\b/i.test(lower))) {
-        const updates = uniqueQuotedIds.map(idNum => classifyTaskUpdateSegment(raw, idNum));
-        return { ignore: false, type: 'multi_task_update', updates };
-      }
-      return {
-        ignore: false,
-        type: 'clarify_which_task',
-        candidateIds: uniqueQuotedIds,
-        note: raw
-      };
-    }
-  }
-
-  const textWithoutIdsAndMentions = lower
-    .replace(/@\d{10,18}\b/g, '')
-    .replace(/(?:#|task\s*)\d+/gi, '');
-  const pctMatch = textWithoutIdsAndMentions.match(/\b(\d{1,3})\s*(?:%|percent|prcnt|प्रतिशत|फीसदी)/i);
-
-  if (!isExplicitlyTargeted) {
-    if (chatMatchedTasks.length === 1 && pctMatch && raw.length <= 45) {
-      targetTaskId = chatMatchedTasks[0].id;
-    } else if (chatMatchedTasks.length > 1 && pctMatch && raw.length <= 45) {
-      return {
-        ignore: false,
-        type: 'clarify_which_task',
-        candidateIds: chatMatchedTasks.map(t => t.id),
-        note: raw
-      };
-    } else {
-      return { ignore: true };
-    }
-  }
-
-  const singleResult = classifyTaskUpdateSegment(raw, targetTaskId);
-  return { ignore: false, ...singleResult };
+  return null;
 }
 
 function formatIntervalLabel(mins) {
@@ -809,7 +660,7 @@ async function startWhatsApp() {
         if (key && key.id && sentMessagesForRetry.has(key.id)) {
           return sentMessagesForRetry.get(key.id);
         }
-        return { conversation: '⏰ Task Reminder Check-in (Please reply with your task #ID and % progress)' };
+        return { conversation: '⏰ Task Reminder' };
       }
     });
 
@@ -911,14 +762,9 @@ async function startWhatsApp() {
 
         const contextInfo = msg.message.extendedTextMessage?.contextInfo;
         const mentionedJids = contextInfo?.mentionedJid || [];
-        const quotedMsg = contextInfo?.quotedMessage;
-        const quotedText =
-          quotedMsg?.conversation ||
-          quotedMsg?.extendedTextMessage?.text ||
-          '';
 
         // A. Assign new task(s) from WhatsApp when message starts with "Task:" or "टास्क:"
-        // Default reminder interval is now 1440 mins (24 Hours)!
+        // Default reminder interval is 1440 mins (24 Hours)!
         if (/^(?:task|टास्क)\s*:/i.test(trimmed)) {
           const intervalMins = parseIntervalMinutes(trimmed, 1440);
           const subTaskStrings = extractMultipleTasks(trimmed);
@@ -953,9 +799,10 @@ async function startWhatsApp() {
               progress: 0,
               status: 'in_progress',
               intervalMins,
+              reminderCount: 0,
               lastNudgeAt: batchNow,
-              nextNudgeAt: sharedNextNudgeAt, // Exact same timestamp so their reminders always go together in ONE combined message!
-              lastNote: 'Assigned',
+              nextNudgeAt: sharedNextNudgeAt,
+              lastNote: '',
               createdAt: new Date().toISOString()
             };
             store.tasks.push(newTask);
@@ -963,29 +810,21 @@ async function startWhatsApp() {
           }
           saveStore();
 
-          if (createdTasks.length === 1) {
-            const t = createdTasks[0];
-            await sendWhatsAppMessage(
-              t.chatId,
-              `📋 *NEW TASK ASSIGNED (#${t.id})*\n\n📌 *Task:* ${t.title}\n⏰ *Auto-Reminder:* ${formatIntervalLabel(t.intervalMins)} (9 AM - 6 PM)\n\n💡 _Update देने के लिए इस मैसेज पर Reply करें या लिखें: "#${t.id} 25% हो गया"_\n🔒 _काम पूरा होने पर बॉस "Approve #${t.id}" लिखकर बंद करेंगे।_`,
-              t.mentions,
-              t.altChatId
-            );
-          } else {
-            const listStr = createdTasks
-              .map(t => `🔹 *#${t.id}:* ${t.title} (0% पूरा हुआ)`)
-              .join('\n');
-            await sendWhatsAppMessage(
-              createdTasks[0].chatId,
-              `📋 *MULTIPLE TASKS ASSIGNED (${createdTasks.length} Tasks)*\n\n${listStr}\n\n⏰ *Auto-Reminder:* ${formatIntervalLabel(intervalMins)} (9 AM - 6 PM) — _सभी का एक साथ एक ही मैसेज में रिमाइंडर आएगा!_\n\n💡 _एक साथ या अलग-अलग अपडेट ऐसे दें:_\n_• "#${createdTasks[0].id} 50% #${createdTasks[1].id} 100%"_\n_• या "#${createdTasks[0].id} 50% हो गया"_`,
-              isGroupChat ? mentionedJids : [],
-              altChatId
-            );
-          }
+          // Clean, minimal message: ONLY the task text, zero extra lines!
+          const cleanMessage = formatCleanTaskMessage(createdTasks, false);
+          await sendWhatsAppMessage(
+            createdTasks[0].chatId,
+            cleanMessage,
+            isGroupChat ? mentionedJids : [],
+            altChatId
+          );
           continue;
         }
 
-        // B. Strict check for active tasks
+        // B. Boss-only Close/Approve command on WhatsApp (ALL other replies are 100% silently ignored!)
+        const closeCmd = parseBossCloseCommand(trimmed);
+        if (!closeCmd) continue;
+
         const allActiveTasks = store.tasks.filter(t => t.status !== 'completed');
         if (allActiveTasks.length === 0) continue;
 
@@ -998,16 +837,7 @@ async function startWhatsApp() {
             (altChatId && (t.chatId === altChatId || t.altChatId === altChatId))
         );
 
-        const parsed = parseIncomingReply(
-          trimmed,
-          quotedText,
-          chatMatchedTasks,
-          allActiveTasks
-        );
-        if (parsed.ignore) continue;
-
-        // Handle Boss Approval ("Approve #101", "Approve #117 #118", "Approve all")
-        if (parsed.type === 'manager_approve') {
+        if (closeCmd.type === 'close_all') {
           if (chatMatchedTasks.length === 0) continue;
           chatMatchedTasks.forEach(t => {
             t.status = 'completed';
@@ -1016,188 +846,32 @@ async function startWhatsApp() {
           saveStore();
           await sendWhatsAppMessage(
             replyTargetJid,
-            `✅ *ALL TASKS APPROVED & CLOSED*\n\nइस चैट के सभी ${chatMatchedTasks.length} टास्क बॉस द्वारा Complete मार्क कर दिए गए हैं। ऑटोमैटिक रिमाइंडर बंद हो गए हैं।`
+            `✅ Closed (${chatMatchedTasks.length} tasks)`
           );
           continue;
         }
 
-        if (parsed.type === 'manager_approve_multi') {
-          const approvedList = [];
-          for (const idNum of parsed.targetIds) {
+        if (closeCmd.type === 'close_ids') {
+          const closedList = [];
+          for (const idNum of closeCmd.targetIds) {
             const t = allActiveTasks.find(x => x.id === idNum);
             if (t) {
               t.status = 'completed';
               t.progress = 100;
-              approvedList.push(t);
+              closedList.push(t);
             }
           }
-          if (approvedList.length > 0) {
+          if (closedList.length > 0) {
             saveStore();
-            if (approvedList.length === 1) {
-              const task = approvedList[0];
-              await sendWhatsAppMessage(
-                task.chatId,
-                `✅ *TASK COMPLETED & APPROVED (#${task.id})*\n\n📌 "${task.title}" को Complete कर दिया गया है। अब इसके रिमाइंडर बंद हो गए हैं।`,
-                task.mentions,
-                task.altChatId
-              );
-            } else {
-              const lines = approvedList.map(t => `✅ *#${t.id}:* ${t.title}`).join('\n');
-              await sendWhatsAppMessage(
-                approvedList[0].chatId,
-                `✅ *${approvedList.length} TASKS APPROVED & CLOSED*\n\n${lines}\n\nइन टास्क के रिमाइंडर अब बंद हो गए हैं।`,
-                approvedList[0].mentions,
-                approvedList[0].altChatId
-              );
-            }
-          }
-          continue;
-        }
-
-        // If employee replied "25% ho gaya" without #ID when multiple tasks are active in the chat
-        if (parsed.type === 'clarify_which_task') {
-          const idExamples = parsed.candidateIds.slice(0, 3).map(id => `#${id}`).join(', ');
-          await sendWhatsAppMessage(
-            replyTargetJid,
-            `❓ *कृपया Task #ID साथ में लिखें*\n\nइस चैट में एक से ज़्यादा टास्क चल रहे हैं (${idExamples}...)।\nकृपया टास्क नंबर के साथ रिप्लाई करें, जैसे:\n• *"#${parsed.candidateIds[0]} ${parsed.note}"*\n• या एक साथ कई टास्क: *"#${parsed.candidateIds[0]} 50% #${parsed.candidateIds[1] || parsed.candidateIds[0]} 100%"*`
-          );
-          continue;
-        }
-
-        // Handle Multi-Task Bulk Update in a single message (e.g. "#117 50% #118 done")
-        if (parsed.type === 'multi_task_update') {
-          const updatedSummaryLines = [];
-          let targetChatForReply = replyTargetJid;
-          let targetAltForReply = altChatId;
-
-          for (const upd of parsed.updates) {
-            const task = allActiveTasks.find(t => t.id === upd.targetId);
-            if (!task) continue;
-            targetChatForReply = task.chatId;
-            targetAltForReply = task.altChatId;
-
-            if (upd.type === 'progress_update') {
-              task.progress = upd.progress;
-              task.lastNote = upd.note;
-              task.status = 'in_progress';
-              updatedSummaryLines.push(`📊 *#${task.id}:* ${task.title} ➔ *${task.progress}% पूरा*`);
-            } else if (upd.type === 'employee_claim_done') {
-              task.progress = 100;
-              task.lastNote = upd.note;
-              task.status = store.settings.requireManagerApproval ? 'pending_approval' : 'completed';
-              updatedSummaryLines.push(
-                store.settings.requireManagerApproval
-                  ? `🔔 *#${task.id}:* ${task.title} ➔ *100% (Pending Boss Approval)*`
-                  : `✅ *#${task.id}:* ${task.title} ➔ *Completed*`
-              );
-            } else if (upd.type === 'delay_or_note') {
-              task.lastNote = upd.note;
-              if (task.status === 'pending_approval' || upd.reopenFrom100) {
-                task.status = 'in_progress';
-                if (task.progress >= 100) task.progress = 90;
-              }
-              updatedSummaryLines.push(`⚠️ *#${task.id}:* ${task.title} ➔ Note: "${upd.note}" (${task.progress}%)`);
-            } else {
-              task.lastNote = upd.note;
-              updatedSummaryLines.push(`📝 *#${task.id}:* ${task.title} ➔ "${upd.note}" (${task.progress}%)`);
-            }
-          }
-
-          if (updatedSummaryLines.length > 0) {
-            saveStore();
+            const closedIdsStr = closedList.map(t => `#${t.id}`).join(', ');
             await sendWhatsAppMessage(
-              targetChatForReply,
-              `📊 *COMBINED TASK UPDATE RECORDED (${updatedSummaryLines.length} Tasks)*\n\n${updatedSummaryLines.join('\n')}\n\n⏰ _बाकी पेंडिंग टास्क का रिमाइंडर तय समय पर एक साथ आएगा।_`,
+              closedList[0].chatId,
+              `✅ Closed (${closedIdsStr})`,
               [],
-              targetAltForReply
+              closedList[0].altChatId
             );
           }
           continue;
-        }
-
-        // Handle Single Task Update
-        const task = allActiveTasks.find(t => t.id === parsed.targetId);
-        if (!task) continue;
-
-        if (!task.chatIdLocked && task.chatId.endsWith('@lid') && replyTargetJid.endsWith('@s.whatsapp.net') && replyTargetJid !== botOwnJid) {
-          task.altChatId = task.chatId;
-          task.chatId = replyTargetJid;
-          task.chatIdLocked = true;
-        } else if (rawRemoteJid && task.chatId !== rawRemoteJid && !task.altChatId && rawRemoteJid !== botOwnJid) {
-          task.altChatId = rawRemoteJid;
-        }
-
-        // Keep nextNudgeAt synced with sibling tasks in the same chat & interval
-        const siblingTasks = allActiveTasks.filter(
-          s => s.id !== task.id && normalizeJid(s.chatId) === normalizeJid(task.chatId) && s.intervalMins === task.intervalMins
-        );
-        const syncedNextNudge = siblingTasks.length > 0 && siblingTasks[0].nextNudgeAt > Date.now()
-          ? siblingTasks[0].nextNudgeAt
-          : Date.now() + task.intervalMins * 60000;
-
-        if (parsed.type === 'progress_update') {
-          task.progress = parsed.progress;
-          task.lastNote = parsed.note;
-          task.status = 'in_progress';
-          task.nextNudgeAt = syncedNextNudge;
-          saveStore();
-
-          await sendWhatsAppMessage(
-            task.chatId,
-            `📊 *TASK UPDATE RECORDED (#${task.id})*\n\n📌 *Task:* ${task.title}\n📈 *Progress:* ${task.progress}% पूरा हुआ (${100 - task.progress}% बाकी है)\n⏰ *Next Reminder:* ${formatIntervalLabel(task.intervalMins)} (9 AM - 6 PM)`,
-            task.mentions,
-            task.altChatId
-          );
-        } else if (parsed.type === 'delay_or_note') {
-          task.lastNote = parsed.note;
-          if (task.status === 'pending_approval' || parsed.reopenFrom100) {
-            task.status = 'in_progress';
-            if (task.progress >= 100) task.progress = 90;
-          }
-          task.nextNudgeAt = syncedNextNudge;
-          saveStore();
-
-          await sendWhatsAppMessage(
-            task.chatId,
-            `⚠️ *DELAY / STATUS NOTED (#${task.id})*\n\n📌 *Task:* ${task.title}\n📝 *Update:* "${parsed.note}"\n📈 *Current Progress:* ${task.progress}% पूरा हुआ\n⏰ _रिमाइंडर (9 AM - 6 PM) चालू रहेगा। कृपया साथ में काम का प्रतिशत भी बताएं।_`,
-            task.mentions,
-            task.altChatId
-          );
-        } else if (parsed.type === 'general_qa_note') {
-          task.lastNote = parsed.note;
-          saveStore();
-
-          await sendWhatsAppMessage(
-            task.chatId,
-            `📝 *NOTE RECORDED (#${task.id})*\n\n📌 *Task:* ${task.title}\n💬 *Reply:* "${parsed.note}"\n📈 *Current Progress:* ${task.progress}% पूरा हुआ\n\n👉 _कृपया यह भी बताएं कि काम कितने प्रतिशत हुआ है (जैसे: "#${task.id} 25 percent ho gaya")।_`,
-            task.mentions,
-            task.altChatId
-          );
-        } else if (parsed.type === 'employee_claim_done') {
-          task.progress = 100;
-          task.lastNote = parsed.note;
-
-          if (store.settings.requireManagerApproval) {
-            task.status = 'pending_approval';
-            task.nextNudgeAt = syncedNextNudge;
-            saveStore();
-
-            await sendWhatsAppMessage(
-              task.chatId,
-              `🔔 *APPROVAL NEEDED (#${task.id})*\n\n📌 *Task:* ${task.title}\nएम्प्लॉई ने लिखा है कि काम पूरा हो गया है ("${parsed.note}")।\n\n👉 *बॉस ध्यान दें:* रिमाइंडर बंद करने के लिए कृपया *"Approve #${task.id}"* या *"Close #${task.id}"* लिखें (या डैशबोर्ड से Approve दबाएं)।`,
-              task.mentions,
-              task.altChatId
-            );
-          } else {
-            task.status = 'completed';
-            saveStore();
-            await sendWhatsAppMessage(
-              task.chatId,
-              `✅ *TASK COMPLETED (#${task.id})*\n\n📌 "${task.title}" पूरा हो गया है। रिमाइंडर बंद कर दिए गए हैं।`,
-              task.mentions,
-              task.altChatId
-            );
-          }
         }
       }
     });
@@ -1307,8 +981,9 @@ app.post('/api/reset-session', async (req, res) => {
 });
 
 /**
- * Assign New Task(s) from Dashboard (v3.3):
- * - Default interval fallback is now 1440 mins (24 Hours).
+ * Assign New Task(s) from Dashboard (v3.6):
+ * - Default interval is 1440 mins (24 Hours).
+ * - Sends ONE clean minimal message with ONLY the task text (no extra boilerplate).
  */
 app.post('/api/assign', async (req, res) => {
   const { employeeName, phone, details, intervalMins } = req.body;
@@ -1337,9 +1012,10 @@ app.post('/api/assign', async (req, res) => {
       progress: 0,
       status: 'in_progress',
       intervalMins: mins,
+      reminderCount: 0,
       lastNudgeAt: batchNow,
-      nextNudgeAt: sharedNextNudgeAt, // Exact same timestamp so reminders are always combined!
-      lastNote: 'Assigned from Dashboard',
+      nextNudgeAt: sharedNextNudgeAt,
+      lastNote: '',
       createdAt: new Date().toISOString()
     };
     store.tasks.push(newTask);
@@ -1347,27 +1023,13 @@ app.post('/api/assign', async (req, res) => {
   }
   saveStore();
 
-  if (createdTasks.length === 1) {
-    const newTask = createdTasks[0];
-    await sendWhatsAppMessage(
-      jid,
-      `📋 *NEW TASK ASSIGNED (#${newTask.id})*\n\n👤 *Assignee:* ${newTask.assignee}\n📌 *Task:* ${newTask.title}\n⏰ *Auto-Reminder:* ${formatIntervalLabel(mins)} (9 AM - 6 PM)\n\n💡 _अपडेट देने के लिए इस मैसेज पर Reply करें या लिखें: "#${newTask.id} 25% हो गया"_`,
-      []
-    );
-  } else if (createdTasks.length > 1) {
-    const listStr = createdTasks
-      .map(t => `🔹 *#${t.id}:* ${t.title} (0% पूरा हुआ)`)
-      .join('\n');
-    await sendWhatsAppMessage(
-      jid,
-      `📋 *MULTIPLE TASKS ASSIGNED (${createdTasks.length} Tasks)*\n👤 *Assignee:* ${employeeName || 'Employee'}\n\n${listStr}\n\n⏰ *Auto-Reminder:* ${formatIntervalLabel(mins)} (9 AM - 6 PM) — _सभी का रिमाइंडर एक साथ एक ही मैसेज में आएगा!_\n\n💡 _एक साथ या अलग-अलग अपडेट ऐसे दें:_\n_• "#${createdTasks[0].id} 50% #${createdTasks[1].id} 100%"_\n_• या "#${createdTasks[0].id} 25% हो गया"_`,
-      []
-    );
-  }
+  const cleanMessage = formatCleanTaskMessage(createdTasks, false);
+  await sendWhatsAppMessage(jid, cleanMessage, []);
 
   res.redirect('/');
 });
 
+// Close / Approve task from Dashboard silently (stops reminders without cluttering WhatsApp)
 app.post('/api/complete/:id', async (req, res) => {
   const id = parseInt(req.params.id, 10);
   const task = store.tasks.find(t => t.id === id);
@@ -1375,12 +1037,6 @@ app.post('/api/complete/:id', async (req, res) => {
     task.status = 'completed';
     task.progress = 100;
     saveStore();
-    await sendWhatsAppMessage(
-      task.chatId,
-      `✅ *TASK APPROVED & COMPLETED (#${task.id})*\n\n📌 "${task.title}" को डैशबोर्ड से Complete कर दिया गया है। अब इसके रिमाइंडर बंद हो गए हैं।`,
-      task.mentions,
-      task.altChatId
-    );
   }
   res.redirect('/');
 });
@@ -1399,7 +1055,6 @@ app.get('/', async (req, res) => {
   const quietNow = isQuietHours();
   const remindedParam = req.query.reminded || null;
 
-  // Group active tasks by chatId so we can show a "🔔 Remind All Combined" button when an employee has multiple tasks
   const chatTaskCounts = {};
   for (const t of activeTasks) {
     const key = normalizeJid(t.chatId);
@@ -1418,7 +1073,7 @@ app.get('/', async (req, res) => {
   <meta charset="UTF-8">
   <meta name="google" content="notranslate">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>WhatsTask Auto-Followup Bot v3.3</title>
+  <title>WhatsTask Auto-Followup Bot v3.6</title>
   <style>
     body { background:#0b1120; color:#f8fafc; font-family:system-ui,-apple-system,sans-serif; margin:0; padding:16px; }
     .card { background:#151f32; border:1px solid #263554; border-radius:16px; padding:20px; max-width:540px; margin:0 auto 16px; }
@@ -1437,8 +1092,8 @@ app.get('/', async (req, res) => {
 </head>
 <body>
   <div class="card" style="text-align:center;">
-    <h1>WhatsTask Auto-Followup Bot v3.3 (Final)</h1>
-    <p style="color:#94a3b8; font-size:13px; margin:0;">Default 24h Reminder • Combined Multi-Task Reminders • 9 AM - 6 PM</p>
+    <h1>WhatsTask Auto-Followup Bot v3.6</h1>
+    <p style="color:#94a3b8; font-size:13px; margin:0;">Clean Minimal Tasks • Silent on Replies • Default 24h (9 AM - 6 PM)</p>
     <div id="statusBadgeContainer">
       ${isConnected
         ? '<span class="badge badge-ok">✅ WhatsApp Connected & Active</span>'
@@ -1518,12 +1173,9 @@ app.get('/', async (req, res) => {
   `}
 
   <div class="card" style="border-color:#14532d; background:#0c1f17;">
-    <h4 style="color:#4ade80; margin:0 0 8px;">💡 मल्टीपल टास्क और संयुक्त (Combined) रिमाइंडर कैसे काम करेगा?</h4>
-    <p style="font-size:13px; color:#cbd5e1; margin:0 0 8px;">1. बिना समय लिखे सीधा <b>Task:</b> लिखने पर अब डिफ़ॉल्ट रूप से <b>24 Hours (Daily)</b> का रिमाइंडर सेट होगा। अगर कम समय चाहिए तो <b>[2h]</b> या <b>[15m]</b> लिख सकते हैं।</p>
-    <pre style="background:#07120d; padding:10px; border-radius:8px; color:#4ade80; font-size:12px; white-space:pre-wrap;">#117 50% #118 100% #123 30%</pre>
-    <p style="font-size:12px; color:#94a3b8; margin:8px 0 0;">
-      2. एम्प्लॉई एक ही मैसेज में कई टास्क का अपडेट दे सकता है या किसी एक का (जैसे: <b>#123 40% हो गया</b>)।
-    </p>
+    <h4 style="color:#4ade80; margin:0 0 8px;">💡 क्लीन टास्क और ऑटो-रिमाइंडर (v3.6)</h4>
+    <p style="font-size:13px; color:#cbd5e1; margin:0 0 6px;">1. <b>Task:</b> लिखकर टास्क डालने पर बस साफ टास्क ही दिखेगा (कोई फालतू टेक्स्ट नहीं) और डिफ़ॉल्ट <b>24 Hours</b> का रिमाइंडर सेट होगा।</p>
+    <p style="font-size:13px; color:#cbd5e1; margin:0 0 6px;">2. किसी के रिप्लाई करने पर बॉट कोई ऑटो-रिप्लाई नहीं भेजेगा—जब तक आप खुद डैशबोर्ड से <b>Close</b> न करें (या WhatsApp में <b>Close #147</b> / <b>Close all</b> न लिखें), रिमाइंडर चलता रहेगा।</p>
   </div>
 
   <div class="card">
@@ -1539,7 +1191,7 @@ app.get('/', async (req, res) => {
         <option value="240">Remind every 4 Hours (Daytime 9AM-6PM)</option>
         <option value="1440" selected>Remind every 24 Hours (Daily 9AM-6PM)</option>
       </select>
-      <button type="submit" class="btn">Send Combined on WhatsApp & Start Reminders</button>
+      <button type="submit" class="btn">Send on WhatsApp & Start Reminders</button>
     </form>
   </div>
 
@@ -1557,12 +1209,10 @@ app.get('/', async (req, res) => {
       <div class="task-row">
         <div style="flex:1; min-width:200px;">
           <div style="font-weight:700; font-size:14px;">#${t.id}: ${t.title}</div>
-          <div style="font-size:12px; color:#94a3b8; margin-top:4px;">Progress: <b>${t.progress}%</b> | Note: ${t.lastNote}</div>
-          <div style="font-size:11px; color:#38bdf8; margin-top:3px;">
+          <div style="font-size:11px; color:#38bdf8; margin-top:4px;">
             ${formatIntervalLabel(t.intervalMins)} • <span style="color:#fbbf24;">${formatNextDueInfo(t.nextNudgeAt)}</span>
-            • <span style="color:#94a3b8;">Last Sent: ${formatISTTime(t.lastNudgeAt)}</span>
+            • <span style="color:#94a3b8;">Reminders: ${t.reminderCount || 0} | Last: ${formatISTTime(t.lastNudgeAt)}</span>
             ${t.lastSendError ? ` • <span style="color:#f87171;">⚠️ ${t.lastSendError}</span>` : ''}
-            ${t.status === 'pending_approval' ? ' • 🔔 Needs Boss Approval' : ''}
           </div>
         </div>
         <div style="display:flex; gap:6px; align-items:center;">
@@ -1570,7 +1220,7 @@ app.get('/', async (req, res) => {
             <button type="submit" title="Send Single Reminder" style="background:#f59e0b; color:#0f172a; border:none; padding:8px 10px; border-radius:8px; font-weight:700; cursor:pointer; font-size:12px;">🔔 Remind</button>
           </form>
           <form method="POST" action="/api/complete/${t.id}" style="margin:0;">
-            <button type="submit" style="background:#059669; color:#fff; border:none; padding:8px 10px; border-radius:8px; font-weight:600; cursor:pointer; font-size:12px;">Approve</button>
+            <button type="submit" style="background:#059669; color:#fff; border:none; padding:8px 10px; border-radius:8px; font-weight:600; cursor:pointer; font-size:12px;">Close</button>
           </form>
           <form method="POST" action="/api/delete/${t.id}" style="margin:0;">
             <button type="submit" style="background:#dc2626; color:#fff; border:none; padding:8px 10px; border-radius:8px; font-weight:600; cursor:pointer; font-size:12px;">🗑️</button>
