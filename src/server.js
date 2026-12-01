@@ -1,18 +1,18 @@
 /**
- * WhatsTask Auto-Followup Bot (Final v3.8 - Auto Private GitHub Gist Cloud Backup + Clean Single-Task Messages)
+ * WhatsTask Auto-Followup Bot (Final v3.7 - Single Task Exact Formatting + Reminder 1, 2, 3 + Silent Replies)
  *
- * KEY UPGRADES IN v3.8:
- * 1. NEVER LOGS OUT ON RENDER FREE TIER RESTARTS (100% Free Automatic Cloud Backup):
- *    - Render Free Tier recycles containers every few days and wipes local disk (`auth_info_baileys` & `tasks_data.json`).
- *    - Just add ONE Environment Variable in Render: `GITHUB_TOKEN` (a GitHub Personal Access Token with `gist` scope).
- *    - The bot automatically creates/finds a PRIVATE (Secret) GitHub Gist ("WhatsTask Bot Cloud Backup"), backs up your WhatsApp login session (gzip-compressed) + tasks whenever they change, and automatically restores them on every Render restart!
- *    - Zero extra npm packages required (uses built-in Node.js `https` & `zlib`).
- * 2. FIXED STUCK "Generating QR Code..." STATE:
- *    - Added a 35-second connection watchdog so `startWhatsApp()` can never get stuck indefinitely.
- * 3. Preserves all v3.7 features:
- *    - 1 message = 1 single task with exact original text & formatting (no splitting, no prepending headers, no #ID numbers in WhatsApp).
- *    - Sequential `⏰ *Reminder 1:*`, `⏰ *Reminder 2:*`, `⏰ *Reminder 3:*` numbering.
- *    - 100% silent on employee replies (no auto-replies), Default 24h interval, Strict 9 AM - 6 PM IST auto-window.
+ * KEY FEATURES IN v3.7:
+ * 1. EXACT SINGLE-TASK FORMATTING (No Splitting, No Clutter!):
+ *    - 1 WhatsApp message (whether 1 point or 15 points with Payments/Works sections) stays ONE single task with exact original formatting preserved.
+ *    - No `#147` / `#148` ID numbers in WhatsApp messages, no "New Task Assigned", no "Auto-Reminder", no "Update" boilerplate.
+ *    - On assign: `📌 *Task:*` + exact message as written.
+ * 2. SEQUENTIAL REMINDER NUMBERING:
+ *    - Day 1: `⏰ *Reminder 1:*` + exact message
+ *    - Day 2: `⏰ *Reminder 2:*` + exact message
+ *    - Day 3: `⏰ *Reminder 3:*` + exact message
+ * 3. 100% SILENT ON EMPLOYEE REPLIES:
+ *    - Bot never sends automatic replies when anyone replies to a task. Reminders continue until you click `Close` / `🗑️` on Dashboard or type `Close #101` / `Close all` on WhatsApp.
+ * 4. Default 24 Hours (1440 mins), Strict 9:00 AM - 6:00 PM IST schedule, Locked Phone JID (`@s.whatsapp.net`), Zero "Waiting for this message" fix, and Manual "🔔 Remind" button.
  */
 
 const express = require('express');
@@ -20,7 +20,6 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const https = require('https');
-const zlib = require('zlib');
 const pino = require('pino');
 const {
   default: makeWASocket,
@@ -41,18 +40,11 @@ const DATA_FILE = path.join(__dirname, 'tasks_data.json');
 const AUTH_FOLDER = path.join(__dirname, 'auth_info_baileys');
 const silentLogger = pino({ level: 'silent' });
 
-const GITHUB_TOKEN = (process.env.GITHUB_TOKEN || '').trim();
-const GIST_DESCRIPTION = 'WhatsTask Bot Cloud Backup (Auto-Managed Private)';
-let activeGistId = (process.env.GIST_ID || '').trim() || null;
-let cloudBackupStatus = GITHUB_TOKEN ? 'Connecting...' : 'Not Configured (Add GITHUB_TOKEN in Render)';
-let cloudSyncTimer = null;
-let isSyncingToCloud = false;
-
 let detectedSelfUrl = process.env.RENDER_EXTERNAL_URL || null;
 
 let store = {
   nextId: 101,
-  lidToPnMap: {},
+  lidToPnMap: {}, // Maps WhatsApp @lid -> real @s.whatsapp.net phone JID
   settings: {
     quietHoursEnabled: true, // Strictly 9:00 AM to 6:00 PM IST (No reminders 6 PM - 9 AM)
     quietStartHour: 18,      // 6:00 PM IST
@@ -61,194 +53,6 @@ let store = {
   },
   tasks: []
 };
-
-// --- GitHub Gist REST API Helper (Zero external dependencies!) ---
-function githubApiRequest(method, apiPath, bodyObj = null) {
-  return new Promise((resolve, reject) => {
-    const bodyStr = bodyObj ? JSON.stringify(bodyObj) : null;
-    const options = {
-      hostname: 'api.github.com',
-      path: apiPath,
-      method,
-      headers: {
-        'User-Agent': 'WhatsTask-Bot-v3.8',
-        'Accept': 'application/vnd.github+json',
-        'Authorization': `Bearer ${GITHUB_TOKEN}`,
-        'X-GitHub-Api-Version': '2022-11-28'
-      }
-    };
-    if (bodyStr) {
-      options.headers['Content-Type'] = 'application/json';
-      options.headers['Content-Length'] = Buffer.byteLength(bodyStr);
-    }
-
-    const req = https.request(options, (res) => {
-      let data = '';
-      res.on('data', chunk => { data += chunk; });
-      res.on('end', () => {
-        try {
-          const parsed = data ? JSON.parse(data) : {};
-          if (res.statusCode >= 200 && res.statusCode < 300) {
-            resolve(parsed);
-          } else {
-            reject(new Error(`GitHub API ${res.statusCode}: ${parsed.message || data.slice(0, 120)}`));
-          }
-        } catch (e) {
-          reject(new Error(`GitHub API parse error (${res.statusCode})`));
-        }
-      });
-    });
-
-    req.setTimeout(15000, () => {
-      req.destroy(new Error('GitHub API request timed out'));
-    });
-    req.on('error', reject);
-    if (bodyStr) req.write(bodyStr);
-    req.end();
-  });
-}
-
-// Pack auth_info_baileys folder into a compact gzipped base64 string
-function packAuthFolderToBase64() {
-  if (!fs.existsSync(AUTH_FOLDER)) return '';
-  const files = fs.readdirSync(AUTH_FOLDER);
-  const bundle = {};
-  let count = 0;
-  for (const f of files) {
-    const fullPath = path.join(AUTH_FOLDER, f);
-    try {
-      if (fs.statSync(fullPath).isFile()) {
-        bundle[f] = fs.readFileSync(fullPath, 'utf8');
-        count++;
-      }
-    } catch (e) {}
-  }
-  if (count === 0) return '';
-  const jsonBuf = Buffer.from(JSON.stringify(bundle), 'utf8');
-  return zlib.gzipSync(jsonBuf).toString('base64');
-}
-
-// Unpack gzipped base64 string back into auth_info_baileys folder
-function unpackBase64ToAuthFolder(b64Str) {
-  if (!b64Str || !b64Str.trim()) return 0;
-  try {
-    const gzBuf = Buffer.from(b64Str.trim(), 'base64');
-    const jsonStr = zlib.gunzipSync(gzBuf).toString('utf8');
-    const bundle = JSON.parse(jsonStr);
-    if (!fs.existsSync(AUTH_FOLDER)) {
-      fs.mkdirSync(AUTH_FOLDER, { recursive: true });
-    }
-    let restoredCount = 0;
-    for (const [filename, content] of Object.entries(bundle)) {
-      const safeName = path.basename(filename);
-      fs.writeFileSync(path.join(AUTH_FOLDER, safeName), content, 'utf8');
-      restoredCount++;
-    }
-    return restoredCount;
-  } catch (e) {
-    console.error('Failed to unpack cloud auth backup:', e.message);
-    return 0;
-  }
-}
-
-// Restore tasks_data.json and auth_info_baileys from Private GitHub Gist on startup
-async function restoreFromCloudBackup() {
-  if (!GITHUB_TOKEN) return;
-  try {
-    let gistData = null;
-
-    if (activeGistId) {
-      gistData = await githubApiRequest('GET', `/gists/${activeGistId}`);
-    } else {
-      const gists = await githubApiRequest('GET', '/gists?per_page=50');
-      const existing = Array.isArray(gists)
-        ? gists.find(g => g.description === GIST_DESCRIPTION)
-        : null;
-      if (existing) {
-        activeGistId = existing.id;
-        gistData = await githubApiRequest('GET', `/gists/${activeGistId}`);
-      } else {
-        // Create a brand new SECRET (private) Gist automatically
-        const created = await githubApiRequest('POST', '/gists', {
-          description: GIST_DESCRIPTION,
-          public: false,
-          files: {
-            'tasks_data.json': { content: JSON.stringify(store, null, 2) }
-          }
-        });
-        activeGistId = created.id;
-        cloudBackupStatus = 'Active (Private Gist Created)';
-        console.log('☁️ Created new Private GitHub Gist for backup:', activeGistId);
-        return;
-      }
-    }
-
-    if (gistData && gistData.files) {
-      // Restore tasks_data.json
-      const tasksFile = gistData.files['tasks_data.json'];
-      if (tasksFile && tasksFile.content) {
-        fs.writeFileSync(DATA_FILE, tasksFile.content, 'utf8');
-        console.log('☁️ Restored tasks_data.json from Private GitHub Gist.');
-      }
-
-      // Restore auth_info_baileys (only if local folder doesn't already have creds.json)
-      const authFile = gistData.files['auth_backup.gz.b64'];
-      const hasLocalCreds = fs.existsSync(path.join(AUTH_FOLDER, 'creds.json'));
-      if (!hasLocalCreds && authFile && authFile.content && authFile.content !== 'EMPTY') {
-        const count = unpackBase64ToAuthFolder(authFile.content);
-        console.log(`☁️ Restored ${count} WhatsApp auth files from Private GitHub Gist!`);
-      }
-      cloudBackupStatus = 'Active (Restored from Private Gist)';
-    }
-  } catch (err) {
-    console.error('⚠️ Cloud restore error:', err.message);
-    cloudBackupStatus = `Error: ${err.message.slice(0, 60)}`;
-  }
-}
-
-// Debounced sync to Private GitHub Gist (runs 6 seconds after changes to avoid rate limits)
-function scheduleCloudSync(forceClearAuth = false) {
-  if (!GITHUB_TOKEN) return;
-  if (cloudSyncTimer) clearTimeout(cloudSyncTimer);
-  cloudSyncTimer = setTimeout(() => {
-    syncToCloudNow(forceClearAuth).catch(() => {});
-  }, forceClearAuth ? 500 : 6000);
-}
-
-async function syncToCloudNow(forceClearAuth = false) {
-  if (!GITHUB_TOKEN || isSyncingToCloud) return;
-  isSyncingToCloud = true;
-  try {
-    if (!activeGistId) {
-      await restoreFromCloudBackup();
-      if (!activeGistId) return;
-    }
-
-    const filesPayload = {
-      'tasks_data.json': { content: JSON.stringify(store, null, 2) }
-    };
-
-    if (forceClearAuth) {
-      filesPayload['auth_backup.gz.b64'] = { content: 'EMPTY' };
-    } else {
-      const packed = packAuthFolderToBase64();
-      if (packed) {
-        filesPayload['auth_backup.gz.b64'] = { content: packed };
-      }
-    }
-
-    await githubApiRequest('PATCH', `/gists/${activeGistId}`, {
-      description: GIST_DESCRIPTION,
-      files: filesPayload
-    });
-    cloudBackupStatus = `Active (Synced ${formatISTTime(Date.now())})`;
-  } catch (err) {
-    console.error('⚠️ Cloud sync error:', err.message);
-    cloudBackupStatus = `Sync Error (${formatISTTime(Date.now())})`;
-  } finally {
-    isSyncingToCloud = false;
-  }
-}
 
 function loadStore() {
   try {
@@ -278,12 +82,18 @@ function loadStore() {
 function saveStore() {
   try {
     fs.writeFileSync(DATA_FILE, JSON.stringify(store, null, 2), 'utf8');
-    scheduleCloudSync(false);
   } catch (e) {
     console.error('Error saving store:', e.message);
   }
 }
 
+loadStore();
+
+/**
+ * Normalizes any JID:
+ * - Strips device ":xx" suffix (e.g., `919876543210:12@s.whatsapp.net` -> `919876543210@s.whatsapp.net`)
+ * - Converts `@lid` to `@s.whatsapp.net` whenever the mapping is known
+ */
 function normalizeJid(jid) {
   if (!jid || typeof jid !== 'string') return jid;
   const clean = jid.replace(/:\d+@/, '@');
@@ -328,48 +138,48 @@ function resolveCanonicalChatIds(msg) {
   return { primaryChatId: rawRemote, altChatId: rawSenderPn || rawParticipantLid || null };
 }
 
-function repairLoadedTasks() {
-  const chatIntervalSyncMap = new Map();
-  for (const t of store.tasks) {
-    if (t.status !== 'completed') {
-      t.chatId = normalizeJid(t.chatId);
-      t.altChatId = normalizeJid(t.altChatId);
+// Startup Self-Healing & Syncing
+const chatIntervalSyncMap = new Map();
+for (const t of store.tasks) {
+  if (t.status !== 'completed') {
+    t.chatId = normalizeJid(t.chatId);
+    t.altChatId = normalizeJid(t.altChatId);
 
-      if (t.chatId && t.chatId.endsWith('@lid') && t.altChatId && t.altChatId.endsWith('@s.whatsapp.net')) {
-        const oldLid = t.chatId;
-        t.chatId = t.altChatId;
-        t.altChatId = oldLid;
-      }
+    if (t.chatId && t.chatId.endsWith('@lid') && t.altChatId && t.altChatId.endsWith('@s.whatsapp.net')) {
+      const oldLid = t.chatId;
+      t.chatId = t.altChatId;
+      t.altChatId = oldLid;
+    }
 
-      if (t.chatId && (t.chatId.endsWith('@s.whatsapp.net') || t.chatId.endsWith('@g.us'))) {
-        t.chatIdLocked = true;
-      }
+    if (t.chatId && (t.chatId.endsWith('@s.whatsapp.net') || t.chatId.endsWith('@g.us'))) {
+      t.chatIdLocked = true;
+    }
 
-      if (t.chatId && !t.chatId.endsWith('@g.us')) {
-        t.mentions = [];
-      }
+    if (t.chatId && !t.chatId.endsWith('@g.us')) {
+      t.mentions = [];
+    }
 
-      t.status = 'in_progress';
-      if (typeof t.reminderCount !== 'number') {
-        t.reminderCount = 0;
-      }
+    t.status = 'in_progress';
+    if (typeof t.reminderCount !== 'number') {
+      t.reminderCount = 0;
+    }
 
-      if (!t.nextNudgeAt) {
-        t.nextNudgeAt = Date.now() + (t.intervalMins || 1440) * 60000;
-      }
+    if (!t.nextNudgeAt) {
+      t.nextNudgeAt = Date.now() + (t.intervalMins || 1440) * 60000;
+    }
 
-      const syncKey = `${t.chatId}_${t.intervalMins}`;
-      if (!chatIntervalSyncMap.has(syncKey)) {
-        chatIntervalSyncMap.set(syncKey, t.nextNudgeAt);
-      } else {
-        const refTime = chatIntervalSyncMap.get(syncKey);
-        if (Math.abs(t.nextNudgeAt - refTime) <= 5 * 60000) {
-          t.nextNudgeAt = refTime;
-        }
+    const syncKey = `${t.chatId}_${t.intervalMins}`;
+    if (!chatIntervalSyncMap.has(syncKey)) {
+      chatIntervalSyncMap.set(syncKey, t.nextNudgeAt);
+    } else {
+      const refTime = chatIntervalSyncMap.get(syncKey);
+      if (Math.abs(t.nextNudgeAt - refTime) <= 5 * 60000) {
+        t.nextNudgeAt = refTime;
       }
     }
   }
 }
+saveStore();
 
 function getISTDate() {
   const now = new Date();
@@ -536,6 +346,9 @@ function sendWhatsAppMessage(rawJid, text, savedMentions = [], fallbackJid = nul
   return sendQueuePromise;
 }
 
+/**
+ * Formats a clean, minimal Task list message with ZERO extra boilerplate text.
+ */
 function formatCleanTaskMessage(tasksList, isReminder = false, reminderNumber = 1) {
   const header = isReminder ? `⏰ *Reminder ${reminderNumber}:*` : '📌 *Task:*';
   if (tasksList.length === 1) {
@@ -600,7 +413,7 @@ async function triggerBatchReminder(tasksList, isManual = false) {
 async function checkAndSendDueReminders() {
   if (isCheckingReminders) return;
   if (!sock || !isConnected) return;
-  if (isQuietHours()) return;
+  if (isQuietHours()) return; // Strictly pause automatic reminders between 6:00 PM and 9:00 AM IST
 
   isCheckingReminders = true;
   try {
@@ -651,6 +464,7 @@ async function checkAndSendDueReminders() {
   }
 }
 
+// Middleware to auto-detect Render URL & trigger due reminders on every incoming HTTP / Cron request
 app.use((req, res, next) => {
   if (!detectedSelfUrl && req.headers.host && !req.headers.host.includes('localhost')) {
     const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
@@ -668,6 +482,7 @@ function cleanTaskText(rawText) {
     .trim();
 }
 
+// Default interval is 1440 minutes (24 Hours) when no interval tag is provided in WhatsApp
 function parseIntervalMinutes(rawText, defaultMins = 1440) {
   const m = rawText.match(/\[(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)\]/i);
   if (m) {
@@ -690,7 +505,7 @@ function parseIntervalMinutes(rawText, defaultMins = 1440) {
   return defaultMins;
 }
 
-// Keep the ENTIRE message as ONE single task exactly as written
+// v3.7: Keep the ENTIRE message as ONE single task exactly as written (no splitting, no prepending headers!)
 function extractMultipleTasks(rawBody) {
   const exactBody = cleanTaskText(rawBody);
   return exactBody ? [exactBody] : [];
@@ -748,7 +563,6 @@ function formatNextDueInfo(nextNudgeAt) {
 }
 
 async function startWhatsApp() {
-  // Watchdog: if isConnecting has been stuck for >35 seconds without opening or QR, allow retry
   if (isConnecting && Date.now() - connectStartedAt < 35000) return;
   isConnecting = true;
   connectStartedAt = Date.now();
@@ -808,10 +622,7 @@ async function startWhatsApp() {
     sock.ev.on('creds.update', () => {
       credsSaveQueue = credsSaveQueue
         .catch(() => {})
-        .then(async () => {
-          await saveCreds();
-          scheduleCloudSync(false);
-        })
+        .then(() => saveCreds())
         .catch(err => console.error('saveCreds error:', err.message));
     });
 
@@ -843,7 +654,6 @@ async function startWhatsApp() {
           if (t.status !== 'completed') t.lastSendError = null;
         }
         saveStore();
-        scheduleCloudSync(false);
 
         setTimeout(() => {
           checkAndSendDueReminders().catch(() => {});
@@ -859,7 +669,6 @@ async function startWhatsApp() {
         if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
           console.log('🔒 Device logged out from phone. Clearing auth session for fresh QR.');
           clearAuthFolder();
-          scheduleCloudSync(true);
           currentQR = null;
           currentPairingCode = null;
           reconnectTimer = setTimeout(startWhatsApp, 3000);
@@ -1052,7 +861,6 @@ app.get('/api/status', (req, res) => {
     qrImageUrl,
     pairingCode: currentPairingCode || null,
     isQuietHours: isQuietHours(),
-    cloudBackupStatus,
     activeTasksCount: store.tasks.filter(t => t.status !== 'completed').length
   });
 });
@@ -1117,7 +925,6 @@ app.post('/api/reset-session', async (req, res) => {
       sock = null;
     }
     clearAuthFolder();
-    scheduleCloudSync(true);
     setTimeout(startWhatsApp, 1000);
   } catch (e) {}
   res.redirect('/');
@@ -1210,7 +1017,7 @@ app.get('/', async (req, res) => {
   <meta charset="UTF-8">
   <meta name="google" content="notranslate">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>WhatsTask Auto-Followup Bot v3.8</title>
+  <title>WhatsTask Auto-Followup Bot v3.7</title>
   <style>
     body { background:#0b1120; color:#f8fafc; font-family:system-ui,-apple-system,sans-serif; margin:0; padding:16px; }
     .card { background:#151f32; border:1px solid #263554; border-radius:16px; padding:20px; max-width:540px; margin:0 auto 16px; }
@@ -1229,18 +1036,15 @@ app.get('/', async (req, res) => {
 </head>
 <body>
   <div class="card" style="text-align:center;">
-    <h1>WhatsTask Auto-Followup Bot v3.8</h1>
-    <p style="color:#94a3b8; font-size:13px; margin:0;">Auto Cloud Backup (GitHub Gist) • Clean Tasks • Default 24h</p>
+    <h1>WhatsTask Auto-Followup Bot v3.7</h1>
+    <p style="color:#94a3b8; font-size:13px; margin:0;">Clean Minimal Tasks • Silent on Replies • Default 24h (9 AM - 6 PM)</p>
     <div id="statusBadgeContainer">
       ${isConnected
         ? '<span class="badge badge-ok">✅ WhatsApp Connected & Active</span>'
         : '<span class="badge badge-warn">📱 Link WhatsApp Below (QR or Phone Number)</span>'}
     </div>
-    <p style="font-size:12px; color:#94a3b8; margin-top:10px; margin-bottom:4px;">
-      IST Time: <b>${timeStr}</b> | Auto-Schedule (9 AM - 6 PM): <b>${quietNow ? '🌙 Night DND (Paused 6PM-9AM)' : '☀️ Daytime Active'}</b>
-    </p>
-    <p style="font-size:11px; color:${GITHUB_TOKEN ? '#38bdf8' : '#fbbf24'}; margin:0;">
-      ☁️ Cloud Backup: <b>${escapeHtml(cloudBackupStatus)}</b>
+    <p style="font-size:12px; color:#94a3b8; margin-top:10px; margin-bottom:0;">
+      IST Time: <b>${timeStr}</b> | Auto-Schedule (9 AM - 6 PM): <b>${quietNow ? '🌙 Night DND (Paused 6PM-9AM)' : '☀️ Daytime Active (Sending Reminders)'}</b>
     </p>
   </div>
 
@@ -1313,7 +1117,7 @@ app.get('/', async (req, res) => {
   `}
 
   <div class="card" style="border-color:#14532d; background:#0c1f17;">
-    <h4 style="color:#4ade80; margin:0 0 8px;">💡 क्लीन टास्क और ऑटो-रिमाइंडर (v3.8)</h4>
+    <h4 style="color:#4ade80; margin:0 0 8px;">💡 क्लीन टास्क और ऑटो-रिमाइंडर (v3.7)</h4>
     <p style="font-size:13px; color:#cbd5e1; margin:0 0 6px;">1. <b>Task:</b> लिखकर टास्क डालने पर पूरा मैसेज एक ही सिंगल टास्क बनेगा और डिफ़ॉल्ट <b>24 Hours</b> पर <b>Reminder 1, Reminder 2...</b> जाएगा।</p>
     <p style="font-size:13px; color:#cbd5e1; margin:0;">2. किसी के रिप्लाई करने पर बॉट कोई ऑटो-रिप्लाई नहीं भेजेगा—जब तक आप खुद <b>Close</b> न करें, रिमाइंडर चलता रहेगा।</p>
   </div>
@@ -1373,16 +1177,7 @@ app.get('/', async (req, res) => {
 </html>`);
 });
 
-// Boot Sequence: First restore WhatsApp session & tasks from Private GitHub Gist, then start WhatsApp!
-async function boot() {
-  app.listen(PORT, () => {
-    console.log(`🚀 Server running on port ${PORT}`);
-  });
-  await restoreFromCloudBackup();
-  loadStore();
-  repairLoadedTasks();
-  saveStore();
+app.listen(PORT, () => {
+  console.log(`🚀 Server running on port ${PORT}`);
   startWhatsApp();
-}
-
-boot();
+});
